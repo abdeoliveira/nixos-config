@@ -10,7 +10,7 @@ connects anywhere. Run every 5 minutes by a systemd user timer (timers/projman-l
 by R in projman. A second run while one is going exits at once.
 
 One colour per machine, answering "would a new job of mine start soon?":
-  nanosim, ltsp72   no queue: busy share of the physical cores, from the 5-minute load average
+  nanosim, gosma    no queue: busy share of the physical cores, from the 5-minute load average
                     (nodes locked for another user or not answering count as busy).
                     green < 30 %, yellow < 80 %, red above.
   dinamo, SDumont   per pool (dinamo's shared queues and vale, best wins; SD1 sequana_cpu, SD2
@@ -21,7 +21,8 @@ One colour per machine, answering "would a new job of mine start soon?":
                     red    otherwise
                     "Queue ahead" = CPUs of other people's pending jobs that wait for resources or
                     priority; jobs held back by their owner's own limits or dependencies don't count.
-Your own jobs are shown next to the dot (cores in use on nanosim/ltsp72, running/queued jobs).
+Your own use (cores on nanosim/gosma, running/queued jobs elsewhere) is listed in projman's L.
+gosma is ltsp72 (192.168.67.72 on nanosim's private net), named as in Alan's alias.
 
 Routes: nanosim is tried directly first and through sdumont-2 when that fails (the
 SDumont VPN blocks the direct route). SDumont needs the VPN. No shared ControlMaster is
@@ -55,7 +56,7 @@ DINAMO_LIMITS = (10, 15)          # running, queued per user; used when qmgr can
 # host, [(partition, short name, band group)]; jobs in other partitions (dev) count for the first group
 SD = {"sd1": ("sdumont-1", [("sequana_cpu", "cpu", "SD1")]),
       "sd2": ("sdumont-2", [("lncc-cpu_amd", "amd", "SD2"), ("lncc-grace", "grace", "grace")])}
-LEVELS = (0.3, 0.8)               # nanosim/ltsp72: busy share for yellow, red
+LEVELS = (0.3, 0.8)               # nanosim/gosma: busy share for yellow, red
 QUEUE_RED = 1.0                   # queue ahead >= this x the pool's CPUs: red
 CHUNK = {"sequana_cpu": 48, "lncc-cpu_amd": 96, "lncc-grace": 72, "shared": 16, "vale": 16}
 SLURM_WAITING = ("Priority", "Resources")          # pending reasons that compete with you
@@ -113,7 +114,7 @@ def jobs_text(r, q):
     return " ".join(t for t in (f"{r}r" if r else "", f"{q}q" if q else "") if t)
 
 
-# ---------------------------------------------------------------- nanosim + ltsp72
+# ---------------------------------------------------------------- nanosim + gosma (ltsp72)
 NANOSIM_SCRIPT = r'''
 sed -n "/#BEGIN-NODES/,/#END-NODES/p" /etc/hosts | grep -v "^#"
 echo "@@locked"
@@ -124,7 +125,7 @@ PROBE='echo $(cat /proc/loadavg) $(ps -L -u $USER -o stat=,comm= | awk "\$1 ~ /^
 for n in $(sed -n "/#BEGIN-NODES/,/#END-NODES/p" /etc/hosts | grep -v "^#" | awk '{print $2}'); do
   ( echo "$n $(timeout 8 ssh -o BatchMode=yes -o ConnectTimeout=4 -o LogLevel=ERROR $n "$PROBE" 2>/dev/null)" ) &
 done
-( echo "ltsp72 $(timeout 8 ssh -o BatchMode=yes -o ConnectTimeout=4 -o LogLevel=ERROR -p 1003 192.168.67.72 "$PROBE" 2>/dev/null)" ) &
+( echo "gosma $(timeout 8 ssh -o BatchMode=yes -o ConnectTimeout=4 -o LogLevel=ERROR -p 1003 192.168.67.72 "$PROBE" 2>/dev/null)" ) &
 echo "headnode $(cat /proc/loadavg)"
 wait
 '''
@@ -193,13 +194,13 @@ def probe_nanosim():
             for k in ("cores", "busy", "mine"):
                 u.pop(k)
         return {"name": name, "ok": True, "note": route, "level": busy_level(frac), "why": why,
-                "mine": f"{mine} cores" if mine else "", "units": units, "lines": lines,
+                "mine": f"{mine} core{'s' if mine != 1 else ''}" if mine else "", "units": units, "lines": lines,
                 "history": {"busy": round(busy, 1), "cores": tot, "mine": mine}}
 
     head = loads.get("headnode") or ["?", "?"]
     return [group("nanosim", [unit(n, c) for n, c in nodes],
                   [f"headnode load {head[1]} (5 min), 8 logical cores"]),
-            group("ltsp72", [unit("ltsp72", LTSP72_CORES)], [])]
+            group("gosma", [unit("gosma", LTSP72_CORES)], [])]
 
 
 # ---------------------------------------------------------------- dinamo
@@ -373,11 +374,11 @@ def probe_sd(key):
 
 
 # ---------------------------------------------------------------- main
-PROBES = [("nanosim", probe_nanosim, ["nanosim", "ltsp72"]),
+PROBES = [("nanosim", probe_nanosim, ["nanosim", "gosma"]),
           ("dinamo", probe_dinamo, ["dinamo"]),
           ("sd1", lambda: probe_sd("sd1"), ["SD1"]),
           ("sd2", lambda: probe_sd("sd2"), ["SD2", "grace"])]
-ORDER = ["nanosim", "ltsp72", "dinamo", "SD1", "SD2", "grace"]
+ORDER = ["nanosim", "gosma", "dinamo", "SD1", "SD2", "grace"]
 HINT = {"SD1": "VPN down?", "SD2": "VPN down?", "grace": "VPN down?"}
 
 

@@ -29,9 +29,9 @@ a restic snapshot, checks both against a SHA-256 manifest of every file (kept ne
 HD copy), and deletes the local folder after you type its name. PATH then points at the HD
 copy and the project is locked as finished. A again restores it, checking the restored
 files against the manifest and offering restic when the HD copy is damaged or missing.
-Load band (bottom line): one dot per machine (nanosim n01-n12, ltsp72, dinamo, SD1, SD2 amd and
+Load band (bottom line): one dot per machine (nanosim n01-n12, gosma, dinamo, SD1, SD2 amd and
 SD2's ARM partition grace) answering "would a new job of mine start soon?": green yes, yellow some wait, red long wait or you are at
-your own limit, grey unreachable. Your own use follows the dot (cores, or running/queued jobs).
+your own limit, grey unreachable. Your own use (cores, running/queued jobs) is listed in L.
 The rules are in projman-load, which writes ~/.cache/projman/load.json every 5 minutes (systemd
 user timer); projman itself never connects anywhere. L shows the reasons and numbers behind each
 dot, R probes now. The band dims and says "stale" after 15 minutes.
@@ -212,7 +212,7 @@ LOADER = os.environ.get("PROJMAN_LOADER", "projman-load")
 LOAD_CACHE = os.path.expanduser("~/.cache/projman/load.json")
 LOAD_STALE = 15 * 60          # seconds: older data is dimmed and marked stale
 LOAD_LEVELS = (0.3, 0.8)      # green below the first, yellow below the second, red above
-SHORT_NAMES = {"nanosim": "nano", "ltsp72": "l72", "dinamo": "din", "grace": "gr"}   # narrowest band
+SHORT_NAMES = {"nanosim": "nano", "dinamo": "din", "grace": "gr"}   # narrowest band
 TICK_MS = 5000                # redraw this often without a key (load band, its age)
 _load = {"mtime": None, "data": None}
 
@@ -785,19 +785,16 @@ def run(stdscr):
         return out
 
     def band_segments(data, level):
-        """(text, attr) pieces of the load band: one dot per machine; level 0 adds your own use
-        after the dot, 1 drops it, 2 also shortens the names."""
+        """(text, attr) pieces of the load band: one dot per machine; level 1 shortens the names."""
         stale = time.time() - data.get("time", 0) > LOAD_STALE
         segs = []
         for g in data.get("groups", []):
             if segs:
-                segs.append(("   " if level < 2 else " ", 0))
+                segs.append(("   " if level < 1 else " ", 0))
             name = g.get("name", "?")
             lv = group_level(g)
-            segs.append(((SHORT_NAMES.get(name, name) if level == 2 else name) + " ", col.dim()))
+            segs.append(((SHORT_NAMES.get(name, name) if level == 1 else name) + " ", col.dim()))
             segs.append(("●" if lv < 3 else "○", col.load(lv, stale)))
-            if level == 0 and g.get("mine") and g.get("ok", True):
-                segs.append((" me " + g["mine"], col.dim()))
         return segs
 
     def draw_band(y, W):
@@ -806,7 +803,7 @@ def run(stdscr):
             put(stdscr, y, 1, clip("load: no data yet · R probes the machines now", W - 2), col.dim())
             return
         stale = time.time() - data.get("time", 0) > LOAD_STALE
-        for level, short in ((0, False), (1, False), (2, False), (2, True)):
+        for level, short in ((0, False), (1, False), (1, True)):
             if short:           # narrowest: "5m" instead of "5 min ago", stale shown by colour only
                 age = ago(data.get("time", 0)).replace("just now", "now").replace(" ago", "")
                 age = age.replace(" min", "m").replace(" h", "h").replace(" d", "d")
