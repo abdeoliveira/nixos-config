@@ -13,7 +13,8 @@ One colour per machine, answering "would a new job of mine start soon?":
   nanosim, ltsp72   no queue: busy share of the physical cores, from the 5-minute load average
                     (nodes locked for another user or not answering count as busy).
                     green < 30 %, yellow < 80 %, red above.
-  dinamo, SDumont   per pool (SDumont partition; dinamo's shared queues and vale), best pool wins:
+  dinamo, SDumont   per pool (dinamo's shared queues and vale, best wins; SD1 sequana_cpu, SD2
+                    lncc-cpu_amd, grace lncc-grace, each its own dot since grace is ARM):
                     red    at your own limit (running jobs or CPUs, read live from sacctmgr/qmgr)
                     green  idle CPUs >= the queue ahead of you + one typical job (CHUNK)
                     yellow queue ahead < QUEUE_RED x the pool's CPUs
@@ -51,8 +52,9 @@ DINAMO_NOTE = {"din45": "vale only"}
 DINAMO_POOLS = [("shared", "medium/long/infinite", lambda q: q != "vale", lambda n: n != "din45"),
                 ("vale", "vale (din45)", lambda q: q == "vale", lambda n: n == "din45")]
 DINAMO_LIMITS = (10, 15)          # running, queued per user; used when qmgr can't be read
-SD = {"sd1": ("sdumont-1", "SD1", [("sequana_cpu", "cpu")]),
-      "sd2": ("sdumont-2", "SD2", [("lncc-cpu_amd", "amd"), ("lncc-grace", "grace")])}
+# host, [(partition, short name, band group)]; jobs in other partitions (dev) count for the first group
+SD = {"sd1": ("sdumont-1", [("sequana_cpu", "cpu", "SD1")]),
+      "sd2": ("sdumont-2", [("lncc-cpu_amd", "amd", "SD2"), ("lncc-grace", "grace", "grace")])}
 LEVELS = (0.3, 0.8)               # nanosim/ltsp72: busy share for yellow, red
 QUEUE_RED = 1.0                   # queue ahead >= this x the pool's CPUs: red
 CHUNK = {"sequana_cpu": 48, "lncc-cpu_amd": 96, "lncc-grace": 72, "shared": 16, "vale": 16}
@@ -300,8 +302,8 @@ def sd_script(parts):
 
 
 def probe_sd(key):
-    host, label, parts = SD[key]
-    out = ssh(host, sd_script([p for p, _ in parts]), 30)
+    host, parts = SD[key]
+    out = ssh(host, sd_script([p for p, _, _ in parts]), 30)
     me = os.environ.get("USER", "")
     cpus, ahead, mine, start, assoc, qos, sect = {}, {}, [], {}, {}, {}, "sinfo"
     for ln in out.splitlines():
@@ -325,7 +327,7 @@ def probe_sd(key):
             qos[f[0]] = f[1:4]
     num = lambda x: int(x) if x.isdigit() else None
     pools = []
-    for p, short in parts:
+    for p, short, grp in parts:
         r_jobs = sum(1 for q, st, _ in mine if q == p and st == "RUNNING")
         r_cpu = sum(c for q, st, c in mine if q == p and st == "RUNNING")
         pend = sum(1 for q, st, _ in mine if q == p and st == "PENDING")
@@ -356,21 +358,27 @@ def probe_sd(key):
                       "text": f"{p}: {i}/{usable} CPUs idle · {aq} CPUs queued ahead by others",
                       "detail": mtxt,
                       "history": {"idle": i, "usable": usable, "ahead": aq, "r_cpu": r_cpu}})
-    lv, why = best(pools)
-    r = sum(1 for _, st, _ in mine if st == "RUNNING")
-    q = sum(1 for _, st, _ in mine if st == "PENDING")
-    return [{"name": label, "ok": True, "note": "", "level": lv, "why": why, "mine": jobs_text(r, q),
-             "pools": pools, "units": [], "lines": [],
-             "history": {"pools": {p["name"]: p.get("history") for p in pools}, "r": r, "q": q}}]
+    labels = list(dict.fromkeys(g for _, _, g in parts))
+    group_of = {p: g for p, _, g in parts}
+    out = []
+    for label in labels:
+        gp = [pl for pl, (_, _, g) in zip(pools, parts) if g == label]
+        lv, why = best(gp)
+        own = [(st) for q, st, _ in mine if group_of.get(q, labels[0]) == label]
+        r, q = own.count("RUNNING"), own.count("PENDING")
+        out.append({"name": label, "ok": True, "note": "", "level": lv, "why": why, "mine": jobs_text(r, q),
+                    "pools": gp, "units": [], "lines": [],
+                    "history": {"pools": {pl["name"]: pl.get("history") for pl in gp}, "r": r, "q": q}})
+    return out
 
 
 # ---------------------------------------------------------------- main
 PROBES = [("nanosim", probe_nanosim, ["nanosim", "ltsp72"]),
           ("dinamo", probe_dinamo, ["dinamo"]),
           ("sd1", lambda: probe_sd("sd1"), ["SD1"]),
-          ("sd2", lambda: probe_sd("sd2"), ["SD2"])]
-ORDER = ["nanosim", "ltsp72", "dinamo", "SD1", "SD2"]
-HINT = {"SD1": "VPN down?", "SD2": "VPN down?"}
+          ("sd2", lambda: probe_sd("sd2"), ["SD2", "grace"])]
+ORDER = ["nanosim", "ltsp72", "dinamo", "SD1", "SD2", "grace"]
+HINT = {"SD1": "VPN down?", "SD2": "VPN down?", "grace": "VPN down?"}
 
 
 def previous():

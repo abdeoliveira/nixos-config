@@ -29,8 +29,8 @@ a restic snapshot, checks both against a SHA-256 manifest of every file (kept ne
 HD copy), and deletes the local folder after you type its name. PATH then points at the HD
 copy and the project is locked as finished. A again restores it, checking the restored
 files against the manifest and offering restic when the HD copy is damaged or missing.
-Load band (bottom line): one dot per machine (nanosim n01-n12, ltsp72, dinamo, SD1, SD2) answering
-"would a new job of mine start soon?": green yes, yellow some wait, red long wait or you are at
+Load band (bottom line): one dot per machine (nanosim n01-n12, ltsp72, dinamo, SD1, SD2 amd and
+SD2's ARM partition grace) answering "would a new job of mine start soon?": green yes, yellow some wait, red long wait or you are at
 your own limit, grey unreachable. Your own use follows the dot (cores, or running/queued jobs).
 The rules are in projman-load, which writes ~/.cache/projman/load.json every 5 minutes (systemd
 user timer); projman itself never connects anywhere. L shows the reasons and numbers behind each
@@ -212,7 +212,7 @@ LOADER = os.environ.get("PROJMAN_LOADER", "projman-load")
 LOAD_CACHE = os.path.expanduser("~/.cache/projman/load.json")
 LOAD_STALE = 15 * 60          # seconds: older data is dimmed and marked stale
 LOAD_LEVELS = (0.3, 0.8)      # green below the first, yellow below the second, red above
-SHORT_NAMES = {"nanosim": "nano", "ltsp72": "l72", "dinamo": "din"}   # narrowest band
+SHORT_NAMES = {"nanosim": "nano", "ltsp72": "l72", "dinamo": "din", "grace": "gr"}   # narrowest band
 TICK_MS = 5000                # redraw this often without a key (load band, its age)
 _load = {"mtime": None, "data": None}
 
@@ -806,9 +806,13 @@ def run(stdscr):
             put(stdscr, y, 1, clip("load: no data yet · R probes the machines now", W - 2), col.dim())
             return
         stale = time.time() - data.get("time", 0) > LOAD_STALE
-        age = ago(data.get("time", 0)) + (" · stale" if stale else "")
-        room = W - 2 - len(age) - 2
-        for level in (0, 1, 2):
+        for level, short in ((0, False), (1, False), (2, False), (2, True)):
+            if short:           # narrowest: "5m" instead of "5 min ago", stale shown by colour only
+                age = ago(data.get("time", 0)).replace("just now", "now").replace(" ago", "")
+                age = age.replace(" min", "m").replace(" h", "h").replace(" d", "d")
+            else:
+                age = ago(data.get("time", 0)) + (" · stale" if stale else "")
+            room = W - 2 - len(age) - 2
             segs = band_segments(data, level)
             if sum(len(t) for t, _ in segs) <= room:
                 break
