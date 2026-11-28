@@ -1,0 +1,309 @@
+#!/usr/bin/env python3
+"""projman-load — probe the load of the compute machines for projman's load band.
+
+    projman-load            probe everything, write the cache, print a short summary
+    projman-load --quiet    same, no output (the systemd timer)
+
+Writes ~/.cache/projman/load.json (atomically), which projman reads. projman itself never
+connects anywhere. Run every 5 minutes by a systemd user timer (timers/projman-load.nix),
+and by R in projman. A second run while one is going exits at once.
+
+What "load" means (frac = 0..1, colours in projman: <0.3 green, <0.8 yellow, else red):
+  nanosim n01-n12   5-minute load average / physical cores (from the headnode's /etc/hosts)
+  ltsp72            5-minute load average / 32 physical cores (64 logical)
+  dinamo            CPUs assigned by PBS / CPUs, per node (din43-din49; din45 is vale only)
+  SDumont           allocated / usable CPUs of a partition (sinfo %C: usable = total - other)
+Nodes locked to another user in nanosim's sshd_config are flagged.
+
+Routes: nanosim is tried directly first and through sdumont-2 when that fails (the
+SDumont VPN blocks the direct route). SDumont needs the VPN. No shared ControlMaster is
+used (a dead one after a VPN switch makes every call hang), every call has a hard time
+limit, and all machines are probed in parallel.
+"""
+import fcntl
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+
+CACHE_DIR = os.path.expanduser("~/.cache/projman")
+CACHE = os.path.join(CACHE_DIR, "load.json")
+LOCK = os.path.join(CACHE_DIR, "load.lock")
+SSH_OPTS = ["-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "BatchMode=yes",
+            "-o", "LogLevel=ERROR", "-o", "ConnectTimeout=5"]
+JUMP = ("ProxyCommand=ssh -o ControlMaster=no -o ControlPath=none -o BatchMode=yes "
+        "-o LogLevel=ERROR -o ConnectTimeout=5 -W %h:%p sdumont-2")
+LTSP72_CORES = 32
+DINAMO_NODES = ["din43", "din44", "din45", "din46", "din47", "din48", "din49"]
+DINAMO_NOTE = {"din45": "vale only"}
+SD = {"sd1": ("sdumont-1", "SD1", [("sequana_cpu", "cpu")]),
+      "sd2": ("sdumont-2", "SD2", [("lncc-cpu_amd", "amd"), ("lncc-grace", "grace")])}
+
+
+class Unreachable(Exception):
+    pass
+
+
+def ssh(host, script, timeout, extra=()):
+    """Run a shell script on host; returns stdout. Raises Unreachable on connection failure."""
+    try:
+        r = subprocess.run(["ssh", *SSH_OPTS, *extra, host, script], capture_output=True,
+                           text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        raise Unreachable(f"no answer within {timeout} s")
+    if r.returncode == 255:
+        msg = (r.stderr.strip().splitlines() or ["connection failed"])[-1]
+        raise Unreachable(msg[:120])
+    return r.stdout
+
+
+def pct(f):
+    return f"{100 * f:.0f}%"
+
+
+# ---------------------------------------------------------------- nanosim + ltsp72
+NANOSIM_SCRIPT = r'''
+sed -n "/#BEGIN-NODES/,/#END-NODES/p" /etc/hosts | grep -v "^#"
+echo "@@locked"
+sed -n "/BEGIN LOCKED NODES/,/END LOCKED NODES/p" /etc/ssh/sshd_config 2>/dev/null | grep -v "^[[:space:]]*#"
+echo "@@loads"
+for n in $(sed -n "/#BEGIN-NODES/,/#END-NODES/p" /etc/hosts | grep -v "^#" | awk '{print $2}'); do
+  ( echo "$n $(timeout 8 ssh -o BatchMode=yes -o ConnectTimeout=4 -o LogLevel=ERROR $n cat /proc/loadavg 2>/dev/null)" ) &
+done
+( echo "ltsp72 $(timeout 8 ssh -o BatchMode=yes -o ConnectTimeout=4 -o LogLevel=ERROR -p 1003 192.168.67.72 cat /proc/loadavg 2>/dev/null)" ) &
+echo "headnode $(cat /proc/loadavg)"
+wait
+'''
+
+
+def probe_nanosim():
+    route = "direct"
+    try:
+        out = ssh("nanosim", NANOSIM_SCRIPT, 30)
+    except Unreachable:
+        route = "via sdumont-2"
+        out = ssh("nanosim", NANOSIM_SCRIPT, 40, ["-o", JUMP])
+    nodes, locked, loads, sect = [], {}, {}, "hosts"
+    addr = {}
+    lock_addr = None
+    for ln in out.splitlines():
+        if ln.startswith("@@"):
+            sect = ln[2:]
+            continue
+        f = ln.split()
+        if not f:
+            continue
+        if sect == "hosts" and len(f) >= 5 and f[2] == "#":
+            # IP hostname # model physical-cores RAM
+            nodes.append((f[1], int(f[4]) if f[4].isdigit() else None))
+            addr[f[0]] = f[1]
+        elif sect == "locked":
+            if f[0] == "Match" and len(f) >= 3 and f[1] == "Address":
+                lock_addr = f[2]
+            elif f[0] == "AllowUsers" and lock_addr:
+                locked[addr.get(lock_addr, lock_addr)] = " ".join(f[1:])
+                lock_addr = None
+        elif sect == "loads":
+            loads[f[0]] = f[1:]
+    me = os.environ.get("USER", "oliveira")
+
+    def unit(name, cores):
+        la = loads.get(name) or []
+        lk = locked.get(name, "")
+        u = {"name": name, "frac": None, "text": "", "flag": ""}
+        if lk and me not in lk.split():
+            u["flag"] = "locked"
+            u["text"] = f"locked for {lk}"
+        if len(la) < 2 or not cores:
+            u["text"] = "no answer" + (f" · {u['text']}" if u["text"] else "")
+            return u
+        l5 = float(la[1])
+        u["frac"] = l5 / cores
+        u["text"] = (f"load {l5:.1f} / {cores} cores ({pct(l5 / cores)})"
+                     + (f" · {u['text']}" if u["text"] else ""))
+        return u
+
+    head = loads.get("headnode") or ["?", "?"]
+    nan = {"name": "nanosim", "ok": True, "note": route,
+           "units": [unit(n, c) for n, c in nodes],
+           "lines": [f"headnode load {head[1]} (5 min), 8 logical cores"]}
+    ltsp = {"name": "ltsp72", "ok": True, "note": route,
+            "units": [unit("ltsp72", LTSP72_CORES)], "lines": []}
+    return [nan, ltsp]
+
+
+# ---------------------------------------------------------------- dinamo
+DINAMO_SCRIPT = r'''
+pbsnodes -aSj 2>/dev/null
+echo "@@queues"
+qstat -Q 2>/dev/null
+echo "@@mine"
+qstat -u $USER 2>/dev/null | awk 'NR>5 {print $3, $10}'
+'''
+
+
+def probe_dinamo():
+    out = ssh("dinamo", DINAMO_SCRIPT, 40, ["-o", "ConnectTimeout=15"])
+    nodes, queues, mine, sect = {}, [], {}, "nodes"
+    for ln in out.splitlines():
+        if ln.startswith("@@"):
+            sect = ln[2:]
+            continue
+        f = ln.split()
+        if sect == "nodes" and f and f[0].startswith("din") and len(f) >= 7:
+            m = re.match(r"(\d+)/(\d+)", f[6])
+            if m:
+                nodes[f[0]] = (f[1], int(m.group(1)), int(m.group(2)))
+        elif sect == "queues" and len(f) >= 7 and f[2].isdigit() and f[0] not in ("Queue",):
+            if int(f[5]) or int(f[6]):
+                queues.append(f"{f[0]} {f[5]} queued, {f[6]} running")
+        elif sect == "mine" and len(f) == 2:
+            q, st = f
+            mine.setdefault(q, {}).setdefault(st, 0)
+            mine[q][st] += 1
+    units = []
+    for n in DINAMO_NODES + sorted(set(nodes) - set(DINAMO_NODES)):
+        st = nodes.get(n)
+        if n not in DINAMO_NODES and (st is None or st[0] == "state-unknown"):
+            continue
+        u = {"name": n, "frac": None, "text": "", "flag": ""}
+        note = f" · {DINAMO_NOTE[n]}" if n in DINAMO_NOTE else ""
+        if st is None:
+            u["text"] = "not listed by pbsnodes" + note
+        elif not st[0] in ("free", "job-busy", "job-exclusive", "resv-exclusive"):
+            u["text"] = st[0] + note
+        else:
+            free, tot = st[1], st[2]
+            u["frac"] = (tot - free) / tot if tot else None
+            u["text"] = f"{tot - free}/{tot} CPUs assigned ({pct((tot - free) / tot)}), {st[0]}{note}"
+        units.append(u)
+    lines = ["queues: " + ("; ".join(queues) if queues else "empty")]
+    names = {"R": "running", "Q": "queued", "H": "held"}
+    if mine:
+        lines.append("mine: " + "; ".join(
+            f"{q} " + ", ".join(f"{c} {names.get(s, s)}" for s, c in sorted(d.items(), key=lambda x: x[0] != "R"))
+            for q, d in sorted(mine.items())))
+    else:
+        lines.append("mine: none")
+    return [{"name": "dinamo", "ok": True, "note": "", "units": units, "lines": lines}]
+
+
+# ---------------------------------------------------------------- SDumont
+def sd_script(parts):
+    p = ",".join(parts)
+    loop = " ".join(parts)
+    return (f'sinfo -h -p {p} -o "%P|%C"\n'
+            f'echo "@@pending"\n'
+            f'for p in {loop}; do echo "$p $(squeue -h -p $p -t PD -o %i | wc -l)"; done\n'
+            f'echo "@@mine"\n'
+            f'squeue -h -u $USER -o "%P %T"\n')
+
+
+def probe_sd(key):
+    host, label, parts = SD[key]
+    out = ssh(host, sd_script([p for p, _ in parts]), 30)
+    cpus, pend, mine, sect = {}, {}, {}, "sinfo"
+    for ln in out.splitlines():
+        if ln.startswith("@@"):
+            sect = ln[2:]
+            continue
+        if sect == "sinfo" and "|" in ln:
+            p, c = ln.split("|", 1)
+            cpus[p.rstrip("*")] = [int(x) for x in c.split("/")]
+        elif sect == "pending" and len(ln.split()) == 2:
+            p, n = ln.split()
+            pend[p] = int(n)
+        elif sect == "mine" and len(ln.split()) == 2:
+            p, st = ln.split()
+            mine.setdefault(p, {}).setdefault(st, 0)
+            mine[p][st] += 1
+    units, lines = [], []
+    for p, short in parts:
+        u = {"name": short, "frac": None, "text": "", "flag": ""}
+        if p in cpus:
+            a, i, o, t = cpus[p]
+            usable = t - o
+            u["frac"] = a / usable if usable else None
+            mj = mine.get(p, {})
+            mtxt = ", ".join(f"{c} {s.lower()}" for s, c in sorted(mj.items())) or "none"
+            u["text"] = (f"{p}: {a}/{usable} CPUs allocated ({pct(a / usable) if usable else '?'}), "
+                         f"{i} idle · {pend.get(p, '?')} jobs pending · mine: {mtxt}")
+        else:
+            u["text"] = f"{p}: not reported by sinfo"
+        units.append(u)
+    return [{"name": label, "ok": True, "note": "", "units": units, "lines": lines, "show_names": True}]
+
+
+# ---------------------------------------------------------------- main
+PROBES = [("nanosim", probe_nanosim, ["nanosim", "ltsp72"]),
+          ("dinamo", probe_dinamo, ["dinamo"]),
+          ("sd1", lambda: probe_sd("sd1"), ["SD1"]),
+          ("sd2", lambda: probe_sd("sd2"), ["SD2"])]
+ORDER = ["nanosim", "ltsp72", "dinamo", "SD1", "SD2"]
+HINT = {"SD1": "VPN down?", "SD2": "VPN down?"}
+
+
+def previous():
+    try:
+        with open(CACHE, encoding="utf-8") as f:
+            return {g["name"]: g for g in json.load(f).get("groups", [])}
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+
+
+def main():
+    quiet = "--quiet" in sys.argv
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    lockf = open(LOCK, "w")
+    try:
+        fcntl.flock(lockf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        if not quiet:
+            print("projman-load: another probe is running")
+        return 0
+    prev = previous()
+    results = {}
+
+    def work(key, fn, names):
+        try:
+            for g in fn():
+                results[g["name"]] = g
+        except Exception as e:                       # one machine never stops the others
+            why = str(e) if isinstance(e, Unreachable) else f"{type(e).__name__}: {e}"
+            for n in names:
+                old = prev.get(n, {})
+                units = [{"name": u["name"], "frac": None, "text": "unreachable", "flag": ""}
+                         for u in old.get("units", [])] or \
+                        [{"name": n, "frac": None, "text": "unreachable", "flag": ""}]
+                results[n] = {"name": n, "ok": False, "note": "",
+                              "error": why + (f" ({HINT[n]})" if n in HINT else ""),
+                              "units": units, "lines": [], "show_names": old.get("show_names", False)}
+
+    threads = [threading.Thread(target=work, args=p) for p in PROBES]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    data = {"time": time.time(), "groups": [results[n] for n in ORDER if n in results]}
+    tmp = CACHE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=1)
+    os.replace(tmp, CACHE)
+    if not quiet:
+        for g in data["groups"]:
+            if not g["ok"]:
+                print(f"{g['name']:8s} unreachable: {g.get('error', '')}")
+                continue
+            print(f"{g['name']:8s} " + (f"[{g['note']}] " if g.get("note") else ""))
+            for u in g["units"]:
+                print(f"    {u['name']:7s} {u['text']}")
+            for ln in g.get("lines", []):
+                print(f"    {ln}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

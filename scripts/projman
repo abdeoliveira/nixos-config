@@ -29,6 +29,11 @@ a restic snapshot, checks both against a SHA-256 manifest of every file (kept ne
 HD copy), and deletes the local folder after you type its name. PATH then points at the HD
 copy and the project is locked as finished. A again restores it, checking the restored
 files against the manifest and offering restic when the HD copy is damaged or missing.
+Load band (bottom line): one dot per node of nanosim (n01-n12), ltsp72, dinamo and per SDumont
+partition, green < 30 %, yellow < 80 %, red above, grey = unreachable or down, ■ = locked to
+another user. Data from ~/.cache/projman/load.json, written every 5 minutes by projman-load
+(systemd user timer); projman itself never connects anywhere. L shows the numbers behind the
+dots (own jobs included), R probes now. The band dims and says "stale" after 15 minutes.
 Navigation (rows with a PATH that exists on this machine):
   g      go: projman exits and the shell lands in PATH (needs the bash wrapper
          function `projman`, which sets $PROJMAN_CDFILE and cd's afterwards)
@@ -202,6 +207,53 @@ TERMINAL = os.environ.get("PROJMAN_TERMINAL", "alacritty")
 CLAUDE_CMD = "claude --continue || claude; exec bash"
 CLAUDE_RESUME_CMD = "claude --resume; exec bash"
 ARCHIVER = os.environ.get("PROJMAN_ARCHIVER", "projman-archive")
+LOADER = os.environ.get("PROJMAN_LOADER", "projman-load")
+LOAD_CACHE = os.path.expanduser("~/.cache/projman/load.json")
+LOAD_STALE = 15 * 60          # seconds: older data is dimmed and marked stale
+LOAD_LEVELS = (0.3, 0.8)      # green below the first, yellow below the second, red above
+SHORT_NAMES = {"nanosim": "nano", "ltsp72": "l72", "dinamo": "din"}   # narrowest band
+TICK_MS = 5000                # redraw this often without a key (load band, its age)
+_load = {"mtime": None, "data": None}
+
+
+def load_data():
+    """The load cache written by projman-load (re-read only when the file changes)."""
+    try:
+        m = os.stat(LOAD_CACHE).st_mtime
+    except OSError:
+        return None
+    if m != _load["mtime"]:
+        try:
+            with open(LOAD_CACHE, encoding="utf-8") as f:
+                d = json.load(f)
+            _load["data"] = d if isinstance(d, dict) and "groups" in d else None
+        except (OSError, ValueError):
+            _load["data"] = None
+        _load["mtime"] = m
+    return _load["data"]
+
+
+def load_level(frac):
+    """0 green, 1 yellow, 2 red, 3 unknown."""
+    if frac is None:
+        return 3
+    return 0 if frac < LOAD_LEVELS[0] else 1 if frac < LOAD_LEVELS[1] else 2
+
+
+def load_glyph(u):
+    return "○" if u.get("frac") is None else "■" if u.get("flag") == "locked" else "●"
+
+
+def ago(t):
+    s = max(0, int(time.time() - t))
+    if s < 60:
+        return "just now"
+    return f"{s // 60} min ago" if s < 3600 else f"{s // 3600} h ago" if s < 86400 else f"{s // 86400} d ago"
+
+
+def run_loader():
+    subprocess.Popen([LOADER, "--quiet"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True)
 
 
 def proj_dir(it):
@@ -276,6 +328,83 @@ def run_archiver(stdscr, it):
     return rec, msg
 
 
+def load_lines(col, data):
+    """Lines of the L window: a list of (text, attr) pieces per line."""
+    out = []
+    stale = time.time() - data.get("time", 0) > LOAD_STALE
+    for g in data.get("groups", []):
+        if out:
+            out.append([])
+        head = [(g.get("name", "?"), col.bright() | curses.A_BOLD)]
+        if not g.get("ok", True):
+            head.append(("  unreachable: " + g.get("error", ""), col.load(2)))
+        elif g.get("note"):
+            head.append(("  " + g["note"], col.dim()))
+        out.append(head)
+        for u in g.get("units") or []:
+            out.append([("  ", 0), (load_glyph(u), col.load(load_level(u.get("frac")), stale)),
+                        (f" {u.get('name', '?'):7s} ", col.bright()), (u.get("text", ""), col.bright())])
+        for ln in g.get("lines") or []:
+            out.append([("            " + ln, col.dim())])
+    return out
+
+
+def show_load(stdscr, col):
+    """The L window: the numbers behind the load band. j/k scroll, R probes, other keys close."""
+    top, note, seen = 0, "", None
+    while True:
+        H, W = stdscr.getmaxyx()
+        data = load_data()
+        if data and data.get("time") != seen:     # new data: drop the "probing…" note
+            note, seen = ("" if seen is not None else note), data.get("time")
+        lines = load_lines(col, data) if data else [[("No load data yet. R probes the machines now.", col.dim())]]
+        w = max(30, min(W - 2, 4 + max(sum(len(t) for t, _ in ln) for ln in lines), 120))
+        h = max(5, min(H - 2, len(lines) + 4))
+        vis = h - 4
+        top = max(0, min(top, len(lines) - vis))
+        win = curses.newwin(h, w, max(0, (H - h) // 2), max(0, (W - w) // 2))
+        win.keypad(True)
+        win.erase()
+        win.box()
+        put(win, 0, 3, " load ", curses.A_BOLD)
+        for n, ln in enumerate(lines[top:top + vis]):
+            x = 2
+            for t, a in ln:
+                t = clip(t, w - 3 - x)
+                put(win, 1 + n, x, t, a)
+                x += len(t)
+        when = ""
+        if data:
+            when = (time.strftime("updated %H:%M", time.localtime(data.get("time", 0)))
+                    + f" ({ago(data.get('time', 0))})")
+        foot = note or f"{when} · R probe now · j/k scroll · any other key closes"
+        put(win, h - 2, 2, clip(foot, w - 4), col.dim())
+        win.refresh()
+        win.timeout(2000)                # pick up new data while open
+        try:
+            k = win.get_wch()
+        except curses.error:
+            continue
+        except KeyboardInterrupt:
+            return
+        finally:
+            win.timeout(-1)
+        if k in ("j", curses.KEY_DOWN):
+            top += 1
+        elif k in ("k", curses.KEY_UP):
+            top = max(0, top - 1)
+        elif k == "R":
+            try:
+                run_loader()
+                note = "probing… the window updates by itself"
+            except OSError as e:
+                note = f"could not start {LOADER}: {e}"
+        elif k == curses.KEY_RESIZE:
+            pass
+        else:
+            return
+
+
 def merge_claude(items):
     """Copy the "claude" and "job" fields from the file on disk into items (Claude Code is
     their only writer, so the disk copy is always the newest). Match by id, else by (desc, path)."""
@@ -333,9 +462,9 @@ def matches(it, query):
 
 
 def prompt(stdscr, col, label, text=""):
-    """One-line input on the bottom-but-one row. Enter = ok, Esc = cancel."""
+    """One-line input on the message row (H-3). Enter = ok, Esc = cancel."""
     H, W = stdscr.getmaxyx()
-    y = H - 2
+    y = H - 3
     while True:
         put(stdscr, y, 0, " " * (W - 1))
         put(stdscr, y, 1, label, col.bright() | curses.A_BOLD)
@@ -427,6 +556,10 @@ class Colors:
         curses.init_pair(61, 245 if rich else curses.COLOR_WHITE, SEL_BG if rich else -1)
         curses.init_pair(62, 252 if rich else curses.COLOR_WHITE, -1)          # bright
         curses.init_pair(63, 252 if rich else curses.COLOR_WHITE, SEL_BG if rich else -1)
+        # load band: green, yellow, red, grey (unknown)
+        for i, (c256, c8) in enumerate(((78, curses.COLOR_GREEN), (220, curses.COLOR_YELLOW),
+                                        (196, curses.COLOR_RED), (242, curses.COLOR_WHITE))):
+            curses.init_pair(64 + i, c256 if rich else c8, -1)
 
     @staticmethod
     def _pair(rank):
@@ -450,6 +583,9 @@ class Colors:
 
     def bright(self, sel=False):
         return curses.color_pair(63 if sel else 62)
+
+    def load(self, level, stale=False):
+        return curses.color_pair(64 + level) | (curses.A_DIM if stale else curses.A_BOLD)
 
 
 # ---------------------------------------------------------------- form
@@ -623,6 +759,59 @@ def run(stdscr):
                 out.append((ln.replace("\xa0", " "), a))
         return out
 
+    def band_segments(data, level):
+        """(text, attr) pieces of the load band; level 0 = a dot per node, 1 = counts per
+        colour, 2 = one dot per machine (its worst node)."""
+        stale = time.time() - data.get("time", 0) > LOAD_STALE
+        segs = []
+        for g in data.get("groups", []):
+            units = g.get("units") or []
+            if segs:
+                segs.append(("   " if level < 2 else "  ", 0))
+            name = g.get("name", "?")
+            segs.append(((SHORT_NAMES.get(name, name) if level == 2 else name) + " ", col.dim()))
+            if level == 0 or (level == 1 and (g.get("show_names") or len(units) <= 2)):
+                for j, u in enumerate(units):
+                    if g.get("show_names") and level == 0:
+                        segs.append(((" " if j else "") + u.get("name", "?") + " ", col.dim()))
+                    segs.append((load_glyph(u), col.load(load_level(u.get("frac")), stale)))
+            elif level == 1:
+                counts = [0, 0, 0, 0]
+                for u in units:
+                    counts[load_level(u.get("frac"))] += 1
+                first = True
+                for lv, c in enumerate(counts):
+                    if c:
+                        segs.append(("" if first else " ", 0))
+                        segs.append((f"{c}●", col.load(lv, stale)))
+                        first = False
+            else:
+                known = [load_level(u.get("frac")) for u in units if u.get("frac") is not None]
+                lv = max(known) if known else 3
+                segs.append(("●" if known else "○", col.load(lv, stale)))
+        return segs
+
+    def draw_band(y, W):
+        data = load_data()
+        if not data:
+            put(stdscr, y, 1, clip("load: no data yet · R probes the machines now", W - 2), col.dim())
+            return
+        stale = time.time() - data.get("time", 0) > LOAD_STALE
+        age = ago(data.get("time", 0)) + (" · stale" if stale else "")
+        room = W - 2 - len(age) - 2
+        for level in (0, 1, 2):
+            segs = band_segments(data, level)
+            if sum(len(t) for t, _ in segs) <= room:
+                break
+        x = 1
+        for t, a in segs:
+            if x + len(t) > room + 1:
+                break
+            put(stdscr, y, x, t, a)
+            x += len(t)
+        put(stdscr, y, W - len(age) - 2, age,
+            col.load(2) if stale else col.dim())
+
     def ordered():
         if view_trash:      # soonest-to-be-purged first
             key = lambda i: (i["mod"], i["desc"].lower())
@@ -662,11 +851,11 @@ def run(stdscr):
         lw = xm + wm + 1                      # width of the list block
         list_top = 3
         if side:
-            list_bot = H - 4                  # visible rows: [list_top, list_bot)
-            bx, by, bw, bh = lw + 2, 2, W - lw - 3, H - 4 - 2
+            list_bot = H - 5                  # visible rows: [list_top, list_bot)
+            bx, by, bw, bh = lw + 2, 2, W - lw - 3, H - 5 - 2
         else:
-            list_bot = list_top + max(3, (H - 7) // 2)
-            bx, by, bw, bh = 1, list_bot + 1, W - 2, H - 4 - (list_bot + 1)
+            list_bot = list_top + max(3, (H - 8) // 2)
+            bx, by, bw, bh = 1, list_bot + 1, W - 2, H - 5 - (list_bot + 1)
         vis = max(1, list_bot - list_top)
         top = max(0, min(top, max(0, len(rows) - vis)))
         if idx < top:
@@ -742,7 +931,7 @@ def run(stdscr):
 
         # detail box of the selected project
         if side:
-            for yy in range(2, H - 3):
+            for yy in range(2, H - 4):
                 put(stdscr, yy, lw, "│", col.dim())
         else:
             put(stdscr, list_bot, 0, "─" * (W - 1), col.dim())
@@ -753,25 +942,31 @@ def run(stdscr):
                     s = clip(s, bw - 1) + "…" if len(s) < bw else clip(s, bw)
                 put(stdscr, by + n, bx, clip(s, bw), a)
 
-        put(stdscr, H - 3, 0, "─" * (W - 1), col.dim())
+        put(stdscr, H - 4, 0, "─" * (W - 1), col.dim())
         if flash:
-            put(stdscr, H - 2, 1, flash, col.dim())
+            put(stdscr, H - 3, 1, clip(flash, W - 2), col.dim())
         if view_trash:
             keys = (f"↑↓/jk move · r restore · 0-{N - 1} move to stage · d delete forever · "
-                    "u undo · / filter · t/Esc back · q quit")
+                    "u undo · / filter · t/Esc back · L load · R refresh load · q quit")
         else:
             keys = ("↑↓/jk move · Enter edit · g go · o terminal · c/C claude continue/resume · a add · "
                     f"0-{N - 1} maturity ({N - 1} finished) · p show finished · A archive · d trash · u undo · "
-                    "/ filter · s flip · m age · t trash · q quit")
-        put(stdscr, H - 1, 1, clip(keys, W - 2), col.dim())
+                    "/ filter · s flip · m age · t trash · L load · R refresh load · q quit")
+        put(stdscr, H - 2, 1, clip(keys, W - 2), col.dim())
+        draw_band(H - 1, W)
         stdscr.refresh()
-        flash = ""
 
         curses.curs_set(0)
+        stdscr.timeout(TICK_MS)           # redraw now and then: the load band and its age
         try:
             k = stdscr.get_wch()
         except KeyboardInterrupt:
             break
+        except curses.error:              # no key within TICK_MS
+            continue
+        finally:
+            stdscr.timeout(-1)            # prompts, forms and confirmations wait for a key
+        flash = ""
         if k in ("q", "Q", "\x03"):
             break
         elif k in (curses.KEY_DOWN, "j") and rows:
@@ -800,6 +995,14 @@ def run(stdscr):
             view_trash, sel = False, None
         elif k == "t":
             view_trash, query, sel = not view_trash, "", None
+        elif k == "R":
+            try:
+                run_loader()
+                flash = "probing the machines (the load band updates in a few seconds)"
+            except OSError as e:
+                flash = f"could not start {LOADER}: {e}"
+        elif k == "L":
+            show_load(stdscr, col)
         elif k == "p" and not view_trash:
             show_finished = not show_finished
             flash = "finished projects shown" if show_finished else "finished projects hidden"
@@ -908,8 +1111,8 @@ def run(stdscr):
         elif k == "d" and sel is not None and proj_dir(sel)[0]:
             flash = f"PATH still exists: {proj_dir(sel)[1]} · delete the folder by hand first"
         elif k == "d" and sel is not None:
-            put(stdscr, H - 2, 1, " " * (W - 2))
-            put(stdscr, H - 2, 1, f"Delete forever “{clip(sel['desc'], 40)}”? (y/N)",
+            put(stdscr, H - 3, 1, " " * (W - 2))
+            put(stdscr, H - 3, 1, f"Delete forever “{clip(sel['desc'], 40)}”? (y/N)",
                 col.bright() | curses.A_BOLD)
             stdscr.refresh()
             if stdscr.get_wch() in ("y", "Y"):

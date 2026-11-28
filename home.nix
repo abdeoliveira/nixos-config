@@ -6,7 +6,8 @@ in
 
 {
   imports = [ 
-  ./timers/simplecron.nix 
+  ./timers/simplecron.nix
+  ./timers/projman-load.nix
   ];
 
   _module.args.my-scripts = my-scripts;
