@@ -1,19 +1,26 @@
 #!/usr/bin/env python3
-"""projman-load — probe the load of the compute machines for projman's load band.
+"""projman-load — probe the compute machines for projman's load band.
 
     projman-load            probe everything, write the cache, print a short summary
     projman-load --quiet    same, no output (the systemd timer)
 
-Writes ~/.cache/projman/load.json (atomically), which projman reads. projman itself never
-connects anywhere. Run every 5 minutes by a systemd user timer (timers/projman-load.nix),
-and by R in projman. A second run while one is going exits at once.
+Writes ~/.cache/projman/load.json (atomically), which projman reads, and appends one line per
+run to ~/.cache/projman/load-history.jsonl (to tune the thresholds). projman itself never
+connects anywhere. Run every 5 minutes by a systemd user timer (timers/projman-load.nix), and
+by R in projman. A second run while one is going exits at once.
 
-What "load" means (frac = 0..1, colours in projman: <0.3 green, <0.8 yellow, else red):
-  nanosim n01-n12   5-minute load average / physical cores (from the headnode's /etc/hosts)
-  ltsp72            5-minute load average / 32 physical cores (64 logical)
-  dinamo            CPUs assigned by PBS / CPUs, per node (din43-din49; din45 is vale only)
-  SDumont           allocated / usable CPUs of a partition (sinfo %C: usable = total - other)
-Nodes locked to another user in nanosim's sshd_config are flagged.
+One colour per machine, answering "would a new job of mine start soon?":
+  nanosim, ltsp72   no queue: busy share of the physical cores, from the 5-minute load average
+                    (nodes locked for another user or not answering count as busy).
+                    green < 30 %, yellow < 80 %, red above.
+  dinamo, SDumont   per pool (SDumont partition; dinamo's shared queues and vale), best pool wins:
+                    red    at your own limit (running jobs or CPUs, read live from sacctmgr/qmgr)
+                    green  idle CPUs >= the queue ahead of you + one typical job (CHUNK)
+                    yellow queue ahead < QUEUE_RED x the pool's CPUs
+                    red    otherwise
+                    "Queue ahead" = CPUs of other people's pending jobs that wait for resources or
+                    priority; jobs held back by their owner's own limits or dependencies don't count.
+Your own jobs are shown next to the dot (cores in use on nanosim/ltsp72, running/queued jobs).
 
 Routes: nanosim is tried directly first and through sdumont-2 when that fails (the
 SDumont VPN blocks the direct route). SDumont needs the VPN. No shared ControlMaster is
@@ -32,6 +39,8 @@ import time
 CACHE_DIR = os.path.expanduser("~/.cache/projman")
 CACHE = os.path.join(CACHE_DIR, "load.json")
 LOCK = os.path.join(CACHE_DIR, "load.lock")
+HISTORY = os.path.join(CACHE_DIR, "load-history.jsonl")
+HISTORY_MAX = 4 * 1024 * 1024     # bytes; the oldest half is dropped beyond this
 SSH_OPTS = ["-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "BatchMode=yes",
             "-o", "LogLevel=ERROR", "-o", "ConnectTimeout=5"]
 JUMP = ("ProxyCommand=ssh -o ControlMaster=no -o ControlPath=none -o BatchMode=yes "
@@ -39,8 +48,15 @@ JUMP = ("ProxyCommand=ssh -o ControlMaster=no -o ControlPath=none -o BatchMode=y
 LTSP72_CORES = 32
 DINAMO_NODES = ["din43", "din44", "din45", "din46", "din47", "din48", "din49"]
 DINAMO_NOTE = {"din45": "vale only"}
+DINAMO_POOLS = [("shared", "medium/long/infinite", lambda q: q != "vale", lambda n: n != "din45"),
+                ("vale", "vale (din45)", lambda q: q == "vale", lambda n: n == "din45")]
+DINAMO_LIMITS = (10, 15)          # running, queued per user; used when qmgr can't be read
 SD = {"sd1": ("sdumont-1", "SD1", [("sequana_cpu", "cpu")]),
       "sd2": ("sdumont-2", "SD2", [("lncc-cpu_amd", "amd"), ("lncc-grace", "grace")])}
+LEVELS = (0.3, 0.8)               # nanosim/ltsp72: busy share for yellow, red
+QUEUE_RED = 1.0                   # queue ahead >= this x the pool's CPUs: red
+CHUNK = {"sequana_cpu": 48, "lncc-cpu_amd": 96, "lncc-grace": 72, "shared": 16, "vale": 16}
+SLURM_WAITING = ("Priority", "Resources")          # pending reasons that compete with you
 
 
 class Unreachable(Exception):
@@ -64,16 +80,49 @@ def pct(f):
     return f"{100 * f:.0f}%"
 
 
+def busy_level(frac):
+    return 0 if frac < LEVELS[0] else 1 if frac < LEVELS[1] else 2
+
+
+def pool_level(capped, idle, ahead, usable, chunk):
+    """Level and reason for a queued pool (see the docstring)."""
+    if capped:
+        return 2, capped
+    ratio = ahead / usable if usable else 0
+    q = f"{ahead} CPUs queued ahead" + (f" ({ratio:.1f}x the pool)" if ahead else "")
+    if idle >= ahead + chunk:
+        return 0, f"{idle} CPUs idle, {q}"
+    if ratio < QUEUE_RED:
+        return 1, f"{idle} CPUs idle, {q}"
+    return 2, q
+
+
+def best(pools):
+    """The group's level and reason: its most available pool."""
+    known = [p for p in pools if p.get("level") is not None]
+    if not known:
+        return None, "no data"
+    b = min(known, key=lambda p: p["level"])
+    same = all(p.get("why") == b["why"] for p in pools)        # e.g. a machine-wide limit
+    return b["level"], (f"{b['name']}: " if len(pools) > 1 and not same else "") + b["why"]
+
+
+def jobs_text(r, q):
+    return " ".join(t for t in (f"{r}r" if r else "", f"{q}q" if q else "") if t)
+
+
 # ---------------------------------------------------------------- nanosim + ltsp72
 NANOSIM_SCRIPT = r'''
 sed -n "/#BEGIN-NODES/,/#END-NODES/p" /etc/hosts | grep -v "^#"
 echo "@@locked"
 sed -n "/BEGIN LOCKED NODES/,/END LOCKED NODES/p" /etc/ssh/sshd_config 2>/dev/null | grep -v "^[[:space:]]*#"
 echo "@@loads"
+# load average, then my running threads (an MPI rank is one busy thread; ps itself excluded)
+PROBE='echo $(cat /proc/loadavg) $(ps -L -u $USER -o stat=,comm= | awk "\$1 ~ /^R/ && \$2 != \"ps\"" | wc -l)'
 for n in $(sed -n "/#BEGIN-NODES/,/#END-NODES/p" /etc/hosts | grep -v "^#" | awk '{print $2}'); do
-  ( echo "$n $(timeout 8 ssh -o BatchMode=yes -o ConnectTimeout=4 -o LogLevel=ERROR $n cat /proc/loadavg 2>/dev/null)" ) &
+  ( echo "$n $(timeout 8 ssh -o BatchMode=yes -o ConnectTimeout=4 -o LogLevel=ERROR $n "$PROBE" 2>/dev/null)" ) &
 done
-( echo "ltsp72 $(timeout 8 ssh -o BatchMode=yes -o ConnectTimeout=4 -o LogLevel=ERROR -p 1003 192.168.67.72 cat /proc/loadavg 2>/dev/null)" ) &
+( echo "ltsp72 $(timeout 8 ssh -o BatchMode=yes -o ConnectTimeout=4 -o LogLevel=ERROR -p 1003 192.168.67.72 "$PROBE" 2>/dev/null)" ) &
 echo "headnode $(cat /proc/loadavg)"
 wait
 '''
@@ -113,7 +162,7 @@ def probe_nanosim():
     def unit(name, cores):
         la = loads.get(name) or []
         lk = locked.get(name, "")
-        u = {"name": name, "frac": None, "text": "", "flag": ""}
+        u = {"name": name, "frac": None, "text": "", "flag": "", "cores": cores, "busy": cores, "mine": 0}
         if lk and me not in lk.split():
             u["flag"] = "locked"
             u["text"] = f"locked for {lk}"
@@ -122,32 +171,50 @@ def probe_nanosim():
             return u
         l5 = float(la[1])
         u["frac"] = l5 / cores
+        u["mine"] = int(la[5]) if len(la) >= 6 and la[5].isdigit() else 0
+        if not u["flag"]:
+            u["busy"] = min(l5, cores)
         u["text"] = (f"load {l5:.1f} / {cores} cores ({pct(l5 / cores)})"
+                     + (f", {u['mine']} mine" if u["mine"] else "")
                      + (f" · {u['text']}" if u["text"] else ""))
         return u
 
+    def group(name, units, lines):
+        tot = sum(u["cores"] or 0 for u in units)
+        busy = sum(u["busy"] or 0 for u in units)
+        mine = sum(u["mine"] for u in units)
+        frac = busy / tot if tot else 1
+        out = [u["name"] for u in units if u["flag"] or u["frac"] is None]
+        why = (f"{tot - busy:.0f} of {tot} cores free"
+               + (f" ({', '.join(out)} locked or not answering)" if out and len(units) > 1 else ""))
+        for u in units:
+            for k in ("cores", "busy", "mine"):
+                u.pop(k)
+        return {"name": name, "ok": True, "note": route, "level": busy_level(frac), "why": why,
+                "mine": f"{mine} cores" if mine else "", "units": units, "lines": lines,
+                "history": {"busy": round(busy, 1), "cores": tot, "mine": mine}}
+
     head = loads.get("headnode") or ["?", "?"]
-    nan = {"name": "nanosim", "ok": True, "note": route,
-           "units": [unit(n, c) for n, c in nodes],
-           "lines": [f"headnode load {head[1]} (5 min), 8 logical cores"]}
-    ltsp = {"name": "ltsp72", "ok": True, "note": route,
-            "units": [unit("ltsp72", LTSP72_CORES)], "lines": []}
-    return [nan, ltsp]
+    return [group("nanosim", [unit(n, c) for n, c in nodes],
+                  [f"headnode load {head[1]} (5 min), 8 logical cores"]),
+            group("ltsp72", [unit("ltsp72", LTSP72_CORES)], [])]
 
 
 # ---------------------------------------------------------------- dinamo
 DINAMO_SCRIPT = r'''
 pbsnodes -aSj 2>/dev/null
-echo "@@queues"
-qstat -Q 2>/dev/null
-echo "@@mine"
-qstat -u $USER 2>/dev/null | awk 'NR>5 {print $3, $10}'
+echo "@@jobs"
+qstat -as 2>/dev/null
+echo "@@limits"
+qmgr -c "print server" 2>/dev/null | grep -E "max_run|queued_jobs_threshold"
 '''
 
 
 def probe_dinamo():
     out = ssh("dinamo", DINAMO_SCRIPT, 40, ["-o", "ConnectTimeout=15"])
-    nodes, queues, mine, sect = {}, [], {}, "nodes"
+    me = os.environ.get("USER", "oliveira")
+    nodes, jobs, sect = {}, [], "nodes"
+    max_run, max_q = DINAMO_LIMITS
     for ln in out.splitlines():
         if ln.startswith("@@"):
             sect = ln[2:]
@@ -157,13 +224,40 @@ def probe_dinamo():
             m = re.match(r"(\d+)/(\d+)", f[6])
             if m:
                 nodes[f[0]] = (f[1], int(m.group(1)), int(m.group(2)))
-        elif sect == "queues" and len(f) >= 7 and f[2].isdigit() and f[0] not in ("Queue",):
-            if int(f[5]) or int(f[6]):
-                queues.append(f"{f[0]} {f[5]} queued, {f[6]} running")
-        elif sect == "mine" and len(f) == 2:
-            q, st = f
-            mine.setdefault(q, {}).setdefault(st, 0)
-            mine[q][st] += 1
+        elif sect == "jobs":
+            # job line: id user queue name sessid nds tsk mem time S elap; its comment follows
+            if len(f) >= 11 and re.match(r"\d+(\[\d*\])?\.", f[0]):
+                jobs.append({"user": f[1], "queue": f[2], "cpus": int(f[6]) if f[6].isdigit() else 0,
+                             "state": f[9], "comment": ""})
+            elif jobs and ln[:1].isspace() and f:
+                jobs[-1]["comment"] = ln.strip()
+        elif sect == "limits":
+            m = re.search(r"(max_run|queued_jobs_threshold) \+?= \[u:PBS_GENERIC=(\d+)\]", ln)
+            if m and "queue" not in ln:
+                if m.group(1) == "max_run":
+                    max_run = int(m.group(2))
+                else:
+                    max_q = int(m.group(2))
+    mine = [j for j in jobs if j["user"] == me]
+    my_r = sum(j["state"] == "R" for j in mine)
+    my_q = sum(j["state"] in ("Q", "H") for j in mine)
+    capped = ""
+    if my_r >= max_run:
+        capped = f"at your limit: {my_r}/{max_run} jobs running"
+    up = ("free", "job-busy", "job-exclusive", "resv-exclusive")
+    pools = []
+    for key, label, inq, onnode in DINAMO_POOLS:
+        idle = sum(st[1] for n, st in nodes.items() if onnode(n) and n in DINAMO_NODES and st[0] in up)
+        usable = sum(st[2] for n, st in nodes.items() if onnode(n) and n in DINAMO_NODES and st[0] in up)
+        ahead = sum(j["cpus"] for j in jobs if j["user"] != me and j["state"] == "Q" and inq(j["queue"])
+                    and "limit" not in j["comment"].lower())
+        lv, why = pool_level(capped, idle, ahead, usable, CHUNK[key])
+        pr = sum(j["state"] == "R" for j in mine if inq(j["queue"]))
+        pq = sum(j["state"] in ("Q", "H") for j in mine if inq(j["queue"]))
+        pools.append({"name": key, "level": lv, "why": why,
+                      "text": f"{label}: {idle}/{usable} CPUs idle · {ahead} CPUs queued ahead by others",
+                      "detail": f"mine {pr} running, {pq} queued" if pr or pq else "",
+                      "history": {"idle": idle, "usable": usable, "ahead": ahead}})
     units = []
     for n in DINAMO_NODES + sorted(set(nodes) - set(DINAMO_NODES)):
         st = nodes.get(n)
@@ -173,68 +267,101 @@ def probe_dinamo():
         note = f" · {DINAMO_NOTE[n]}" if n in DINAMO_NOTE else ""
         if st is None:
             u["text"] = "not listed by pbsnodes" + note
-        elif not st[0] in ("free", "job-busy", "job-exclusive", "resv-exclusive"):
+        elif st[0] not in up:
             u["text"] = st[0] + note
         else:
             free, tot = st[1], st[2]
             u["frac"] = (tot - free) / tot if tot else None
             u["text"] = f"{tot - free}/{tot} CPUs assigned ({pct((tot - free) / tot)}), {st[0]}{note}"
         units.append(u)
-    lines = ["queues: " + ("; ".join(queues) if queues else "empty")]
-    names = {"R": "running", "Q": "queued", "H": "held"}
-    if mine:
-        lines.append("mine: " + "; ".join(
-            f"{q} " + ", ".join(f"{c} {names.get(s, s)}" for s, c in sorted(d.items(), key=lambda x: x[0] != "R"))
-            for q, d in sorted(mine.items())))
-    else:
-        lines.append("mine: none")
-    return [{"name": "dinamo", "ok": True, "note": "", "units": units, "lines": lines}]
+    lv, why = best(pools)
+    lines = [f"mine: {my_r} running (limit {max_run}), {my_q} queued (limit {max_q})"]
+    if my_q >= max_q:
+        lines.append("queued limit reached: a new qsub would be refused")
+    return [{"name": "dinamo", "ok": True, "note": "", "level": lv, "why": why,
+             "mine": jobs_text(my_r, my_q), "pools": pools, "units": units, "lines": lines,
+             "history": {"pools": {p["name"]: p["history"] for p in pools}, "r": my_r, "q": my_q}}]
 
 
 # ---------------------------------------------------------------- SDumont
 def sd_script(parts):
     p = ",".join(parts)
-    loop = " ".join(parts)
-    return (f'sinfo -h -p {p} -o "%P|%C"\n'
+    return (f'sinfo -h -p {p} -o "%P|%C|%c"\n'
             f'echo "@@pending"\n'
-            f'for p in {loop}; do echo "$p $(squeue -h -p $p -t PD -o %i | wc -l)"; done\n'
+            f'squeue -h -t PD -p {p} -o "%P|%u|%C|%r"\n'
             f'echo "@@mine"\n'
-            f'squeue -h -u $USER -o "%P %T"\n')
+            f'squeue -h -u $USER -o "%P|%T|%C"\n'
+            f'echo "@@start"\n'
+            f'squeue --start -h -u $USER -t PD -o "%P|%S"\n'
+            f'echo "@@assoc"\n'
+            f'sacctmgr -n -p show assoc where user=$USER format=Partition,QOS,MaxJobs,MaxSubmit\n'
+            f'echo "@@qos"\n'
+            f'sacctmgr -n -p show qos format=Name,MaxJobsPU,MaxSubmitPU,MaxTRESPU\n')
 
 
 def probe_sd(key):
     host, label, parts = SD[key]
     out = ssh(host, sd_script([p for p, _ in parts]), 30)
-    cpus, pend, mine, sect = {}, {}, {}, "sinfo"
+    me = os.environ.get("USER", "")
+    cpus, ahead, mine, start, assoc, qos, sect = {}, {}, [], {}, {}, {}, "sinfo"
     for ln in out.splitlines():
         if ln.startswith("@@"):
             sect = ln[2:]
             continue
-        if sect == "sinfo" and "|" in ln:
-            p, c = ln.split("|", 1)
-            cpus[p.rstrip("*")] = [int(x) for x in c.split("/")]
-        elif sect == "pending" and len(ln.split()) == 2:
-            p, n = ln.split()
-            pend[p] = int(n)
-        elif sect == "mine" and len(ln.split()) == 2:
-            p, st = ln.split()
-            mine.setdefault(p, {}).setdefault(st, 0)
-            mine[p][st] += 1
-    units, lines = [], []
+        f = ln.split("|")
+        if sect == "sinfo" and len(f) >= 2:
+            cpus[f[0].rstrip("*")] = [int(x) for x in f[1].split("/")]
+        elif sect == "pending" and len(f) == 4:
+            p, user, c, why = f
+            if user != me and why in SLURM_WAITING and c.isdigit():
+                ahead[p] = ahead.get(p, 0) + int(c)
+        elif sect == "mine" and len(f) == 3:
+            mine.append((f[0], f[1], int(f[2]) if f[2].isdigit() else 0))
+        elif sect == "start" and len(f) == 2 and f[1][:1].isdigit():
+            start[f[0]] = min(start.get(f[0], f[1]), f[1])
+        elif sect == "assoc" and len(f) >= 4:
+            assoc[f[0]] = f[1:4]
+        elif sect == "qos" and len(f) >= 4:
+            qos[f[0]] = f[1:4]
+    num = lambda x: int(x) if x.isdigit() else None
+    pools = []
     for p, short in parts:
-        u = {"name": short, "frac": None, "text": "", "flag": ""}
-        if p in cpus:
-            a, i, o, t = cpus[p]
-            usable = t - o
-            u["frac"] = a / usable if usable else None
-            mj = mine.get(p, {})
-            mtxt = ", ".join(f"{c} {s.lower()}" for s, c in sorted(mj.items())) or "none"
-            u["text"] = (f"{p}: {a}/{usable} CPUs allocated ({pct(a / usable) if usable else '?'}), "
-                         f"{i} idle · {pend.get(p, '?')} jobs pending · mine: {mtxt}")
-        else:
-            u["text"] = f"{p}: not reported by sinfo"
-        units.append(u)
-    return [{"name": label, "ok": True, "note": "", "units": units, "lines": lines, "show_names": True}]
+        r_jobs = sum(1 for q, st, _ in mine if q == p and st == "RUNNING")
+        r_cpu = sum(c for q, st, c in mine if q == p and st == "RUNNING")
+        pend = sum(1 for q, st, _ in mine if q == p and st == "PENDING")
+        a_qos, a_jobs, a_sub = (assoc.get(p) or ["", "", ""])
+        q_jobs, q_sub, q_tres = (qos.get(a_qos) or ["", "", ""])
+        max_jobs = num(a_jobs) or num(q_jobs)
+        max_sub = num(a_sub) or num(q_sub)
+        m = re.search(r"cpu=(\d+)", q_tres)
+        max_cpu = int(m.group(1)) if m else None
+        capped = ""
+        if max_jobs and r_jobs >= max_jobs:
+            capped = f"at your limit: {r_jobs}/{max_jobs} jobs running"
+        elif max_cpu and max_cpu - r_cpu < CHUNK[p]:
+            capped = f"at your limit: {r_cpu}/{max_cpu} CPUs running"
+        lim = ", ".join(t for t in (f"{max_jobs} jobs" if max_jobs else "", f"{max_cpu} CPUs" if max_cpu else "",
+                                    f"{max_sub} submitted" if max_sub else "") if t)
+        mtxt = (f"mine {r_jobs} running ({r_cpu} CPUs), {pend} pending"
+                + (f", next start ~{start[p][5:16].replace('T', ' ')}" if p in start else "")
+                + (f" · limits {lim}" if lim else ""))
+        if p not in cpus:
+            pools.append({"name": short, "level": None, "why": "not reported by sinfo",
+                          "text": f"{p}: not reported by sinfo", "detail": mtxt})
+            continue
+        a, i, o, t = cpus[p]
+        usable, aq = t - o, ahead.get(p, 0)
+        lv, why = pool_level(capped, i, aq, usable, CHUNK[p])
+        pools.append({"name": short, "level": lv, "why": why,
+                      "text": f"{p}: {i}/{usable} CPUs idle · {aq} CPUs queued ahead by others",
+                      "detail": mtxt,
+                      "history": {"idle": i, "usable": usable, "ahead": aq, "r_cpu": r_cpu}})
+    lv, why = best(pools)
+    r = sum(1 for _, st, _ in mine if st == "RUNNING")
+    q = sum(1 for _, st, _ in mine if st == "PENDING")
+    return [{"name": label, "ok": True, "note": "", "level": lv, "why": why, "mine": jobs_text(r, q),
+             "pools": pools, "units": [], "lines": [],
+             "history": {"pools": {p["name"]: p.get("history") for p in pools}, "r": r, "q": q}}]
 
 
 # ---------------------------------------------------------------- main
@@ -278,16 +405,30 @@ def main():
                 units = [{"name": u["name"], "frac": None, "text": "unreachable", "flag": ""}
                          for u in old.get("units", [])] or \
                         [{"name": n, "frac": None, "text": "unreachable", "flag": ""}]
-                results[n] = {"name": n, "ok": False, "note": "",
-                              "error": why + (f" ({HINT[n]})" if n in HINT else ""),
-                              "units": units, "lines": [], "show_names": old.get("show_names", False)}
+                results[n] = {"name": n, "ok": False, "note": "", "level": None, "why": "unreachable",
+                              "mine": "", "error": why + (f" ({HINT[n]})" if n in HINT and isinstance(e, Unreachable) else ""),
+                              "units": units, "lines": []}
 
     threads = [threading.Thread(target=work, args=p) for p in PROBES]
     for t in threads:
         t.start()
     for t in threads:
         t.join()
-    data = {"time": time.time(), "groups": [results[n] for n in ORDER if n in results]}
+    now = time.time()
+    groups = [results[n] for n in ORDER if n in results]
+    hist = {g["name"]: dict(g.pop("history", None) or {}, level=g.get("level")) for g in groups}
+    data = {"time": now, "groups": groups}
+    try:
+        with open(HISTORY, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"t": round(now), "g": hist}, separators=(",", ":")) + "\n")
+        if os.path.getsize(HISTORY) > HISTORY_MAX:
+            with open(HISTORY, encoding="utf-8") as f:
+                rows = f.readlines()
+            with open(HISTORY + ".tmp", "w", encoding="utf-8") as f:
+                f.writelines(rows[len(rows) // 2:])
+            os.replace(HISTORY + ".tmp", HISTORY)
+    except OSError:
+        pass
     tmp = CACHE + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=1)
@@ -297,7 +438,11 @@ def main():
             if not g["ok"]:
                 print(f"{g['name']:8s} unreachable: {g.get('error', '')}")
                 continue
-            print(f"{g['name']:8s} " + (f"[{g['note']}] " if g.get("note") else ""))
+            lv = {0: "green", 1: "yellow", 2: "red", None: "grey"}[g.get("level")]
+            print(f"{g['name']:8s} {lv:6s} {g.get('why', '')}" + (f" · me {g['mine']}" if g.get("mine") else "")
+                  + (f" [{g['note']}]" if g.get("note") else ""))
+            for p in g.get("pools", []):
+                print(f"    {p['text']}" + (f"\n        {p['detail']}" if p.get("detail") else ""))
             for u in g["units"]:
                 print(f"    {u['name']:7s} {u['text']}")
             for ln in g.get("lines", []):

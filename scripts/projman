@@ -29,11 +29,12 @@ a restic snapshot, checks both against a SHA-256 manifest of every file (kept ne
 HD copy), and deletes the local folder after you type its name. PATH then points at the HD
 copy and the project is locked as finished. A again restores it, checking the restored
 files against the manifest and offering restic when the HD copy is damaged or missing.
-Load band (bottom line): one dot per node of nanosim (n01-n12), ltsp72, dinamo and per SDumont
-partition, green < 30 %, yellow < 80 %, red above, grey = unreachable or down, ■ = locked to
-another user. Data from ~/.cache/projman/load.json, written every 5 minutes by projman-load
-(systemd user timer); projman itself never connects anywhere. L shows the numbers behind the
-dots (own jobs included), R probes now. The band dims and says "stale" after 15 minutes.
+Load band (bottom line): one dot per machine (nanosim n01-n12, ltsp72, dinamo, SD1, SD2) answering
+"would a new job of mine start soon?": green yes, yellow some wait, red long wait or you are at
+your own limit, grey unreachable. Your own use follows the dot (cores, or running/queued jobs).
+The rules are in projman-load, which writes ~/.cache/projman/load.json every 5 minutes (systemd
+user timer); projman itself never connects anywhere. L shows the reasons and numbers behind each
+dot, R probes now. The band dims and says "stale" after 15 minutes.
 Navigation (rows with a PATH that exists on this machine):
   g      go: projman exits and the shell lands in PATH (needs the bash wrapper
          function `projman`, which sets $PROJMAN_CDFILE and cd's afterwards)
@@ -244,6 +245,12 @@ def load_glyph(u):
     return "○" if u.get("frac") is None else "■" if u.get("flag") == "locked" else "●"
 
 
+def group_level(g):
+    """A machine's colour (0 green, 1 yellow, 2 red, 3 unknown), as projman-load decided it."""
+    lv = g.get("level")
+    return lv if g.get("ok", True) and lv in (0, 1, 2) else 3
+
+
 def ago(t):
     s = max(0, int(time.time() - t))
     if s < 60:
@@ -335,17 +342,35 @@ def load_lines(col, data):
     for g in data.get("groups", []):
         if out:
             out.append([])
-        head = [(g.get("name", "?"), col.bright() | curses.A_BOLD)]
+        lv = group_level(g)
+        head = [(g.get("name", "?") + " ", col.bright() | curses.A_BOLD),
+                ("●" if lv < 3 else "○", col.load(lv, stale))]
         if not g.get("ok", True):
             head.append(("  unreachable: " + g.get("error", ""), col.load(2)))
-        elif g.get("note"):
-            head.append(("  " + g["note"], col.dim()))
+        else:
+            head.append(("  " + g.get("why", ""), col.bright()))
+            if g.get("mine"):
+                head.append(("  · me " + g["mine"], col.bright()))
+            if g.get("note"):
+                head.append(("  · " + g["note"], col.dim()))
         out.append(head)
-        for u in g.get("units") or []:
+        for p in g.get("pools") or []:
+            plv = p.get("level")
+            out.append([("  ", 0), ("●" if plv in (0, 1, 2) else "○",
+                                    col.load(plv if plv in (0, 1, 2) else 3, stale)),
+                        (" " + p.get("text", ""), col.bright())])
+            if p.get("detail"):
+                out.append([("      " + p["detail"], col.dim())])
+        units = g.get("units") or []
+        if units and len(units) > 1:
+            out.append([("  nodes (share busy):", col.dim())])
+        for u in units if len(units) > 1 else []:
             out.append([("  ", 0), (load_glyph(u), col.load(load_level(u.get("frac")), stale)),
                         (f" {u.get('name', '?'):7s} ", col.bright()), (u.get("text", ""), col.bright())])
+        if len(units) == 1 and g.get("ok", True):
+            out.append([("    " + units[0].get("text", ""), col.dim())])
         for ln in g.get("lines") or []:
-            out.append([("            " + ln, col.dim())])
+            out.append([("    " + ln, col.dim())])
     return out
 
 
@@ -358,7 +383,7 @@ def show_load(stdscr, col):
         if data and data.get("time") != seen:     # new data: drop the "probing…" note
             note, seen = ("" if seen is not None else note), data.get("time")
         lines = load_lines(col, data) if data else [[("No load data yet. R probes the machines now.", col.dim())]]
-        w = max(30, min(W - 2, 4 + max(sum(len(t) for t, _ in ln) for ln in lines), 120))
+        w = max(30, min(W - 2, 5 + max(sum(len(t) for t, _ in ln) for ln in lines), 120))
         h = max(5, min(H - 2, len(lines) + 4))
         vis = h - 4
         top = max(0, min(top, len(lines) - vis))
@@ -760,35 +785,19 @@ def run(stdscr):
         return out
 
     def band_segments(data, level):
-        """(text, attr) pieces of the load band; level 0 = a dot per node, 1 = counts per
-        colour, 2 = one dot per machine (its worst node)."""
+        """(text, attr) pieces of the load band: one dot per machine; level 0 adds your own use
+        after the dot, 1 drops it, 2 also shortens the names."""
         stale = time.time() - data.get("time", 0) > LOAD_STALE
         segs = []
         for g in data.get("groups", []):
-            units = g.get("units") or []
             if segs:
-                segs.append(("   " if level < 2 else "  ", 0))
+                segs.append(("   " if level < 2 else " ", 0))
             name = g.get("name", "?")
+            lv = group_level(g)
             segs.append(((SHORT_NAMES.get(name, name) if level == 2 else name) + " ", col.dim()))
-            if level == 0 or (level == 1 and (g.get("show_names") or len(units) <= 2)):
-                for j, u in enumerate(units):
-                    if g.get("show_names") and level == 0:
-                        segs.append(((" " if j else "") + u.get("name", "?") + " ", col.dim()))
-                    segs.append((load_glyph(u), col.load(load_level(u.get("frac")), stale)))
-            elif level == 1:
-                counts = [0, 0, 0, 0]
-                for u in units:
-                    counts[load_level(u.get("frac"))] += 1
-                first = True
-                for lv, c in enumerate(counts):
-                    if c:
-                        segs.append(("" if first else " ", 0))
-                        segs.append((f"{c}●", col.load(lv, stale)))
-                        first = False
-            else:
-                known = [load_level(u.get("frac")) for u in units if u.get("frac") is not None]
-                lv = max(known) if known else 3
-                segs.append(("●" if known else "○", col.load(lv, stale)))
+            segs.append(("●" if lv < 3 else "○", col.load(lv, stale)))
+            if level == 0 and g.get("mine") and g.get("ok", True):
+                segs.append((" me " + g["mine"], col.dim()))
         return segs
 
     def draw_band(y, W):
