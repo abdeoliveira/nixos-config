@@ -11,4 +11,6 @@ with pkgs; [
   # lammps-interface
   # Other packages
   gh
+  # spell checker for the Claude Code prompt (spellcheck in ~/.claude/settings.json), with its dictionary wired in
+  (hunspell.withDicts (d: [ d.en_US ]))
 ]

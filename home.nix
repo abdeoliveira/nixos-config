@@ -100,6 +100,12 @@ programs.neovim = {
   plugins = [pkgs.vimPlugins.dracula-vim];
   extraConfig = ''
     colorscheme dracula
+    " Claude Code prompt opened with Ctrl+G: spell check on (z= lists suggestions, ]s / [s jump between errors)
+    if $CLAUDECODE ==# '1'
+      set spell spelllang=en_us
+    endif
+    " insert mode: Ctrl+L replaces the last misspelled word with the first suggestion
+    inoremap <C-l> <c-g>u<Esc>[s1z=`]a<c-g>u
   '';
 };
 
