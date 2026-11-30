@@ -451,6 +451,20 @@ def merge_claude(items):
             it["claude"], it["job"] = v
 
 
+_disk_mtime = {"m": None}
+
+
+def refresh_claude(items):
+    """On the redraw timer: re-read the "claude" and "job" fields, only when the file changed."""
+    try:
+        m = os.stat(DATA_FILE).st_mtime
+    except OSError:
+        return
+    if m != _disk_mtime["m"]:
+        _disk_mtime["m"] = m
+        merge_claude(items)
+
+
 def save(items):
     """Write atomically; the previous version is kept as <file>.bak (one-step undo)."""
     merge_claude(items)
@@ -973,6 +987,7 @@ def run(stdscr):
         except KeyboardInterrupt:
             break
         except curses.error:              # no key within TICK_MS
+            refresh_claude(items)         # pick up claude/job lines Claude Code wrote meanwhile
             continue
         finally:
             stdscr.timeout(-1)            # prompts, forms and confirmations wait for a key
