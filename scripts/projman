@@ -251,6 +251,23 @@ def group_level(g):
     return lv if g.get("ok", True) and lv in (0, 1, 2) else 3
 
 
+def key_lines(items, width):
+    """The key legend on two lines, split where both are about equally long. items are
+    (full, short) labels: the full ones when they fit, else the short ones (None = left out),
+    then with a tighter separator, else the second line ends with "…"."""
+    for k, sep in ((0, " · "), (1, " · "), (1, "  ")):
+        labels = [it[k] for it in items if it[k]]          # a short label may be None: dropped
+        splits = [(sep.join(labels[:i]), sep.join(labels[i:])) for i in range(1, len(labels))]
+        a, b = min(splits, key=lambda ab: max(len(ab[0]), len(ab[1])))
+        if max(len(a), len(b)) <= width:
+            return [a, b]
+    i = 1
+    while i < len(labels) and len(sep.join(labels[:i + 1])) <= width:
+        i += 1
+    a, b = sep.join(labels[:i]), sep.join(labels[i:])
+    return [a[:width], b if len(b) <= width else b[:width - 1] + "…"]
+
+
 def ago(t):
     s = max(0, int(time.time() - t))
     if s < 60:
@@ -501,9 +518,9 @@ def matches(it, query):
 
 
 def prompt(stdscr, col, label, text=""):
-    """One-line input on the message row (H-3). Enter = ok, Esc = cancel."""
+    """One-line input on the message row (H-4). Enter = ok, Esc = cancel."""
     H, W = stdscr.getmaxyx()
-    y = H - 3
+    y = H - 4
     while True:
         put(stdscr, y, 0, " " * (W - 1))
         put(stdscr, y, 1, label, col.bright() | curses.A_BOLD)
@@ -875,11 +892,11 @@ def run(stdscr):
         lw = xm + wm + 1                      # width of the list block
         list_top = 3
         if side:
-            list_bot = H - 5                  # visible rows: [list_top, list_bot)
-            bx, by, bw, bh = lw + 2, 2, W - lw - 3, H - 5 - 2
+            list_bot = H - 6                  # visible rows: [list_top, list_bot)
+            bx, by, bw, bh = lw + 2, 2, W - lw - 3, H - 6 - 2
         else:
-            list_bot = list_top + max(3, (H - 8) // 2)
-            bx, by, bw, bh = 1, list_bot + 1, W - 2, H - 5 - (list_bot + 1)
+            list_bot = list_top + max(3, (H - 9) // 2)
+            bx, by, bw, bh = 1, list_bot + 1, W - 2, H - 6 - (list_bot + 1)
         vis = max(1, list_bot - list_top)
         top = max(0, min(top, max(0, len(rows) - vis)))
         if idx < top:
@@ -955,7 +972,7 @@ def run(stdscr):
 
         # detail box of the selected project
         if side:
-            for yy in range(2, H - 4):
+            for yy in range(2, H - 5):
                 put(stdscr, yy, lw, "│", col.dim())
         else:
             put(stdscr, list_bot, 0, "─" * (W - 1), col.dim())
@@ -966,17 +983,23 @@ def run(stdscr):
                     s = clip(s, bw - 1) + "…" if len(s) < bw else clip(s, bw)
                 put(stdscr, by + n, bx, clip(s, bw), a)
 
-        put(stdscr, H - 4, 0, "─" * (W - 1), col.dim())
+        put(stdscr, H - 5, 0, "─" * (W - 1), col.dim())
         if flash:
-            put(stdscr, H - 3, 1, clip(flash, W - 2), col.dim())
+            put(stdscr, H - 4, 1, clip(flash, W - 2), col.dim())
         if view_trash:
-            keys = (f"↑↓/jk move · r restore · 0-{N - 1} move to stage · d delete forever · "
-                    "u undo · / filter · t/Esc back · L load · R refresh load · q quit")
+            keys = [("↑↓/jk move", "jk move"), ("r restore", "r restore"),
+                    (f"0-{N - 1} move to stage", f"0-{N - 1} stage"), ("d delete forever", "d delete"),
+                    ("u undo", "u undo"), ("/ filter", "/ filter"), ("t/Esc back", "t back"),
+                    ("L load", "L load"), ("R refresh", "R probe"), ("q quit", "q quit")]
         else:
-            keys = ("↑↓/jk move · Enter edit · g go · o terminal · c/C claude continue/resume · a add · "
-                    f"0-{N - 1} maturity ({N - 1} finished) · p show finished · A archive · d trash · u undo · "
-                    "/ filter · s flip · m age · t trash · L load · R refresh load · q quit")
-        put(stdscr, H - 2, 1, clip(keys, W - 2), col.dim())
+            keys = [("↑↓/jk move", None), ("Enter edit", "⏎ edit"), ("g go", "g go"),
+                    ("o terminal", "o term"), ("c/C claude continue/resume", "c/C claude"), ("a add", "a add"),
+                    (f"0-{N - 1} stage ({N - 1} finished)", f"0-{N - 1} stage"), ("p show finished", "p finished"),
+                    ("A archive", "A archive"), ("d trash", "d trash"), ("u undo", "u undo"),
+                    ("/ filter", "/ filter"), ("s flip", "s flip"), ("m age", "m age"), ("t trash", "t trash"),
+                    ("L load", "L load"), ("R refresh", "R probe"), ("q quit", "q quit")]
+        for n, ln in enumerate(key_lines(keys, W - 2)):
+            put(stdscr, H - 3 + n, 1, ln, col.dim())
         draw_band(H - 1, W)
         stdscr.refresh()
 
@@ -1136,8 +1159,8 @@ def run(stdscr):
         elif k == "d" and sel is not None and proj_dir(sel)[0]:
             flash = f"PATH still exists: {proj_dir(sel)[1]} · delete the folder by hand first"
         elif k == "d" and sel is not None:
-            put(stdscr, H - 3, 1, " " * (W - 2))
-            put(stdscr, H - 3, 1, f"Delete forever “{clip(sel['desc'], 40)}”? (y/N)",
+            put(stdscr, H - 4, 1, " " * (W - 2))
+            put(stdscr, H - 4, 1, f"Delete forever “{clip(sel['desc'], 40)}”? (y/N)",
                 col.bright() | curses.A_BOLD)
             stdscr.refresh()
             if stdscr.get_wch() in ("y", "Y"):
